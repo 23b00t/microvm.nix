@@ -2,6 +2,15 @@
 
 ## Unreleased: `main` branch
 
+* Runner scripts now forward command-line arguments to the hypervisor,
+  allowing extra VMM options for a single invocation with
+  `nix run .#my-microvm -- <args>`.
+
+* Declarative MicroVMs root their `booted` runner under
+  `/nix/var/nix/gcroots/microvm/booted-<name>`, as `microvm create`
+  already does for imperative ones, so garbage collection can no longer
+  remove `microvm-shutdown` from under a running VM (#633).
+
 * Shell scripts to setup virtiofsd, interfaces, and PCI devices for
   pass-through have moved from systemd units in the host to the `bin/`
   subdirectory of MicroVM packages. That means you can actually use
@@ -47,6 +56,11 @@
   in both the host and the guest. Set the new
   `microvm.storeDiskDirect = false` to restore buffered reads.
   Enabling it on an unsupported VMM is an error.
+* QEMU: fix guests with both `hotplugMem` and virtiofs shares freezing
+  after a while. QEMU only hands fd-backed MAP_SHARED RAM to vhost-user
+  backends, so virtiofsd could not see hot-plugged memory and eventually
+  exited with "no memory region for this address range". The virtio-mem
+  backend is now a shared memfd when shares are in use, like base RAM.
 
 ## 0.5.0 (2024-04-06)
 

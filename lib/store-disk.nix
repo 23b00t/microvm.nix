@@ -10,23 +10,6 @@
 }:
 
 let
-  erofs-utils =
-    # Is deduplication option specified?
-    if lib.elem "-Ededupe" erofsFlags
-    then
-      # If specified, stick to the single-threaded erofs-utils
-      # to not scare anyone with warning messages. mkfs.erofs
-      # has no multi-threaded -Ededupe, so it forces
-      # single-threaded compression.
-      pkgs.buildPackages.erofs-utils
-    else
-      # Otherwise rebuild mkfs.erofs with multi-threading.
-      pkgs.buildPackages.erofs-utils.overrideAttrs (attrs: {
-        configureFlags = attrs.configureFlags ++ [
-          "--enable-multithreading"
-        ];
-      });
-
   erofsFlags' = builtins.concatStringsSep " " erofsFlags;
   squashfsFlags' = builtins.concatStringsSep " " squashfsFlags;
 
@@ -69,7 +52,7 @@ pkgs.buildPackages.runCommandLocal "microvm-store-disk.${type}" {
     pkgs.buildPackages.util-linux
     {
       squashfs = pkgs.buildPackages.squashfs-tools-ng;
-      erofs = erofs-utils;
+      erofs = pkgs.buildPackages.erofs-utils;
     }.${type}
   ];
   __structuredAttrs = true;

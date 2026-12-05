@@ -118,7 +118,9 @@ in
       default = false;
       description = ''
         Whether to use hugepages as memory backend.
-        (Currently only respected if using cloud-hypervisor)
+        Supported by cloud-hypervisor and crosvm. On crosvm this only advises
+        the host kernel to use transparent hugepages; it does not reserve
+        hugepages or guarantee runtime usage of hugepages.
       '';
     };
 
@@ -367,10 +369,24 @@ in
               Enable vhost-net for TAP interfaces.
 
               When enabled, packet processing is offloaded to the kernel's
-              vhost-net module instead of QEMU userspace, significantly
+              vhost-net module instead of hypervisor userspace, significantly
               improving network throughput (~10 Gbps vs ~1.5 Gbps).
 
-              Requires the vhost_net kernel module on the host.
+              Supported by QEMU and crosvm. Requires the vhost_net kernel
+              module and access to /dev/vhost-net on the host.
+            '';
+          };
+          offload = mkOption {
+            type = types.bool;
+            default = false;
+            description = ''
+              Enable the checksum and segmentation offloads
+              (`offload_csum`, `offload_tso`, `offload_ufo`) on the
+              cloud-hypervisor network device.
+
+              When false, cloud-hypervisor's default applies: on up to
+              v53, off since v54 because of CVE-2026-99999. Only enable
+              them on a host kernel with the fix for it.
             '';
           };
         };
@@ -470,7 +486,7 @@ in
     };
 
     devices = mkOption {
-      description = "PCI/USB devices that are passed from the host to the MicroVM";
+      description = "PCI/platform/USB devices that are passed from the host to the MicroVM";
       default = [];
       example = literalExpression /* nix */ ''
         [ {
@@ -486,12 +502,12 @@ in
           path = "vendorid=0xabcd,productid=0x0123";
         } ]
       '';
-      type = with types; listOf (submodule {
+      type = with types; listOf (submodule ({ config, ... }: {
         options = {
           bus = mkOption {
-            type = enum [ "pci" "usb" ];
+            type = enum [ "pci" "platform" "usb" ];
             description = ''
-              Device is either on the `pci` or the `usb` bus
+              Bus that identifies the host device.
             '';
           };
           path = mkOption {
@@ -523,8 +539,42 @@ in
               '';
             };
           };
+          crosvm = {
+            dtSymbol = mkOption {
+              type = nullOr str;
+              default = null;
+              description = "Device-tree symbol assigned to this device.";
+            };
+            guestAddress = mkOption {
+              type = nullOr str;
+              default = null;
+              description = "PCI address assigned to this device in the guest.";
+            };
+            iommu = mkOption {
+              type = enum [ "off" "viommu" "coiommu" ];
+              default = if config.bus == "platform" then "off" else "viommu";
+              defaultText = literalExpression ''if config.bus == "platform" then "off" else "viommu"'';
+              description = "Crosvm IOMMU mode for this device.";
+            };
+            mmioBase = mkOption {
+              type = nullOr ints.unsigned;
+              default = null;
+              description = ''
+                Exact guest physical address for a single-region Crosvm platform device.
+                Requires a Crosvm build with the Ghaf `mmio-base` extension.
+              '';
+            };
+            mapEarly = mkOption {
+              type = bool;
+              default = false;
+              description = ''
+                Map this Crosvm platform device before guest execution starts.
+                Requires a Crosvm build with the Ghaf `map-early` extension.
+              '';
+            };
+          };
         };
-      });
+      }));
     };
 
     vsock.cid = mkOption {
@@ -852,6 +902,41 @@ in
       type = with types; listOf str;
       default = [];
       description = "Extra arguments to pass to crosvm.";
+    };
+
+    crosvm.deviceTreeOverlays = mkOption {
+      type = with types; listOf str;
+      default = [];
+      description = "Device-tree overlay filenames passed to Crosvm.";
+    };
+
+    crosvm.memoryBase = mkOption {
+      type = with types; nullOr ints.unsigned;
+      default = null;
+      description = ''
+        Base guest physical address of Crosvm RAM.
+        Requires a Crosvm build with the Ghaf `--mem base` extension.
+      '';
+    };
+
+    crosvm.platformMmio = mkOption {
+      type = with types; nullOr (submodule {
+        options = {
+          base = mkOption {
+            type = ints.unsigned;
+            description = "Base guest physical address of the Crosvm platform MMIO aperture.";
+          };
+          size = mkOption {
+            type = ints.positive;
+            description = "Size in bytes of the Crosvm platform MMIO aperture.";
+          };
+        };
+      });
+      default = null;
+      description = ''
+        Explicit Crosvm platform MMIO aperture.
+        Requires a Crosvm build with the Ghaf `--platform-mmio` extension.
+      '';
     };
 
     crosvm.pivotRoot = mkOption {

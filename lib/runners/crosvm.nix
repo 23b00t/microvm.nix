@@ -10,9 +10,10 @@ let
   inherit (pkgs.stdenv.hostPlatform) system;
   inherit (microvmConfig)
     vcpu mem balloon initialBalloonMem hotplugMem hotpluggedMem user volumes shares
-    socket devices vsock graphics credentialFiles
+    socket devices vsock graphics credentialFiles hugepageMem
     kernel initrdPath storeDisk storeOnDisk storeDiskDirect;
-  inherit (microvmConfig.crosvm) pivotRoot extraArgs;
+  inherit (microvmConfig.crosvm)
+    pivotRoot extraArgs deviceTreeOverlays memoryBase platformMmio;
 
   crosvmPkg = microvmConfig.crosvm.package;
 
@@ -34,10 +35,33 @@ let
     vulkan = true;
   };
 
+  formatAddress = value: "0x${lib.toLower (lib.toHexString value)}";
+
+  vfioDeviceArgs = { bus, path, crosvm, ... }: [
+    "--vfio"
+    (lib.concatStringsSep "," {
+      pci = [
+        "/sys/bus/pci/devices/${path}"
+        "iommu=${crosvm.iommu}"
+      ]
+      ++ lib.optional (crosvm.guestAddress != null) "guest-address=${crosvm.guestAddress}"
+      ++ lib.optional (crosvm.dtSymbol != null) "dt-symbol=${crosvm.dtSymbol}";
+      platform = [
+        "/sys/bus/platform/devices/${path}"
+        "iommu=${crosvm.iommu}"
+        "dt-symbol=${crosvm.dtSymbol}"
+      ]
+      ++ lib.optional (crosvm.mmioBase != null) "mmio-base=${formatAddress crosvm.mmioBase}"
+      ++ lib.optional crosvm.mapEarly "map-early=true";
+      usb = throw "USB passthrough is not supported on crosvm";
+    }.${bus})
+  ];
+
 in {
 
-  preStart = ''
-    rm -f ${socket}
+  preStart = lib.optionalString (socket != null) ''
+    rm -f '${socket}'
+  '' + ''
     ${microvmConfig.preStart}
     ${lib.optionalString (pivotRoot != null) ''
       mkdir -p ${pivotRoot}
@@ -57,8 +81,8 @@ in {
   command =
     if user != null
     then throw "crosvm will not change user"
-    else if initialBalloonMem != 0
-    then throw "crosvm does not support initialBalloonMem"
+    else if initialBalloonMem > mem
+    then throw "crosvm initialBalloonMem must not exceed mem"
     else if hotplugMem != 0
     then throw "crosvm does not support hotplugMem"
     else if hotpluggedMem != 0
@@ -68,17 +92,24 @@ in {
     else lib.escapeShellArgs (
       [
         "${crosvmPkg}/bin/crosvm" "run"
-        "-m" (toString mem)
+        (if memoryBase == null then "-m" else "--mem")
+        (if memoryBase == null then toString mem else "size=${toString mem},base=${formatAddress memoryBase}")
         "-c" (toString vcpu)
         "--serial" "type=stdout,stdin=true"
         "-p" "console=ttyS0,115200 reboot=k panic=1 ${toString microvmConfig.kernelParams}"
       ]
+      ++
+      lib.optionals hugepageMem [ "--hugepages" ]
       ++
       (
         if balloon
         then [ "--balloon-page-reporting" ]
         else [ "--no-balloon" ]
       )
+      ++
+      lib.optionals (initialBalloonMem != 0) [
+        "--init-mem" (toString (mem - initialBalloonMem))
+      ]
       ++
       lib.optionals storeOnDisk [
         "--block" "${storeDisk},o_direct=${lib.boolToString storeDiskDirect},ro=true"
@@ -111,7 +142,9 @@ in {
       ++
       builtins.concatMap ({ proto, tag, source, socket, readOnly, dax, cache, posixAcl, ... }: {
         "virtiofs" =
-          if dax
+          if dax && readOnly then
+            throw "Crosvm built-in virtiofs does not support read-only DAX shares; disable dax"
+          else if dax
           then
             # virtiofsd never negotiates VHOST_USER_PROTOCOL_F_SHMEM_MAP,
             # so crosvm's vhost-user frontend cannot expose a DAX window.
@@ -127,7 +160,7 @@ in {
         ];
       }.${proto}) shares
       ++
-      (builtins.concatMap ({ id, type, mac, ... }: [
+      (builtins.concatMap ({ id, type, mac, tap ? {}, ... }: [
         "--net"
         (lib.concatStringsSep "," ([
           ( if type == "tap"
@@ -139,7 +172,7 @@ in {
           "mac=${mac}"
         # ] ++ lib.optionals (vcpu > 1) [
         #   "vq-pairs=${toString vcpu}"
-        ]))
+        ] ++ lib.optional (type == "tap" && tap.vhost or false) "vhost-net"))
       ]) microvmConfig.interfaces)
       # ++
       # lib.optionals (vcpu > 1) [
@@ -150,16 +183,22 @@ in {
         "--vsock" (toString vsock.cid)
       ]
       ++
+      lib.optionals (platformMmio != null) [
+        "--platform-mmio"
+        "base=${formatAddress platformMmio.base},size=${formatAddress platformMmio.size}"
+      ]
+      ++
+      builtins.concatMap (overlay: [
+        "--device-tree-overlay" overlay
+      ]) deviceTreeOverlays
+      ++
       [
         "--initrd" initrdPath
         kernelPath
       ]
     )
-    + " " + # Move vfio-pci outside of
-      lib.concatStringsSep " " (lib.concatMap ({ bus, path, ... }: {
-        pci = [ "--vfio" "/sys/bus/pci/devices/${path},iommu=viommu" ];
-        usb = throw "USB passthrough is not supported on crosvm";
-      }.${bus}) devices)
+    + " " + # Keep host device paths outside of the Nix store.
+      lib.escapeShellArgs (lib.concatMap vfioDeviceArgs devices)
     + " " + lib.escapeShellArgs extraArgs;
 
   canShutdown = socket != null;
@@ -167,7 +206,7 @@ in {
   shutdownCommand =
     if socket != null
     then ''
-        ${crosvmPkg}/bin/crosvm powerbtn ${socket}
+        ${crosvmPkg}/bin/crosvm ${if pkgs.stdenv.hostPlatform.isAarch64 then "stop" else "powerbtn"} ${socket}
       ''
     else throw "Cannot shutdown without socket";
 
